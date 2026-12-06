@@ -36,6 +36,11 @@ RUN python -c "import torch, torchvision, vllm, transformers, tokenizers, snac, 
           'vllm:', vllm.__version__, 'transformers:', transformers.__version__, \
           'tokenizers:', tokenizers.__version__)"
 
+# Install gcc/python3.11-dev for Triton runtime kernel compilation (placed after pip install to preserve Docker cache)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc g++ python3.11-dev \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY engine.py handler.py /app/
 

@@ -6,21 +6,22 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/opt/venv/bin:$PATH" \
     HF_HOME="/tmp/hf_cache" \
     HF_HUB_ENABLE_HF_TRANSFER=0 \
-    HF_HUB_OFFLINE=1
+    HF_HUB_OFFLINE=1 \
+    VLLM_USE_V1=0
 
-# System dependencies: Python 3.11, venv, and FFmpeg for audio stitching/DSP
+# System dependencies: curl, gcc/g++ (Triton runtime JIT), FFmpeg for audio stitching/DSP
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.11 python3.11-venv python3-pip ffmpeg git ca-certificates \
+    curl ca-certificates gcc g++ ffmpeg git \
     && rm -rf /var/lib/apt/lists/*
 
-# Isolated venv outside /runpod-volume and decoupled from Debian apt packages
-RUN python3.11 -m venv /opt/venv && \
-    pip install --no-cache-dir --upgrade pip wheel
+# Install uv and Python 3.11.11 (avoids Ubuntu 22.04's buggy Python 3.11.0rc1 that segfaults Triton)
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh && \
+    uv venv /opt/venv --python 3.11.11 --seed
 
-# Install vLLM (CanopyAI-pinned baseline) + Orpheus/RunPod runtime in one pass
-RUN pip install --no-cache-dir \
-    "vllm==0.7.3" \
-    "transformers>=4.49.0,<5.0.0" \
+# Install verified vLLM 0.9.1 + transformers 4.51.3 + Orpheus/RunPod runtime in one pass
+RUN uv pip install --python /opt/venv/bin/python --no-cache \
+    "vllm==0.9.1" \
+    "transformers==4.51.3" \
     "sentencepiece" \
     "protobuf" \
     "snac" \
@@ -31,15 +32,9 @@ RUN pip install --no-cache-dir \
     "runpod"
 
 # Build-time validation: fail CI immediately on CUDA op mismatches or missing wheels
-RUN python -c "import torch, torchvision, vllm, transformers, tokenizers, snac, hf_transfer, boto3, runpod; \
-    print('torch:', torch.__version__, 'tv:', torchvision.__version__, \
-          'vllm:', vllm.__version__, 'transformers:', transformers.__version__, \
-          'tokenizers:', tokenizers.__version__)"
-
-# Install gcc/python3.11-dev for Triton runtime kernel compilation (placed after pip install to preserve Docker cache)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ python3.11-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN python -c "import sys, torch, torchvision, triton, vllm, transformers, tokenizers, snac, hf_transfer, boto3, runpod; \
+    print('python:', sys.version.split()[0], 'torch:', torch.__version__, 'triton:', triton.__version__, \
+          'vllm:', vllm.__version__, 'transformers:', transformers.__version__)"
 
 WORKDIR /app
 COPY engine.py handler.py /app/

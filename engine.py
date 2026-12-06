@@ -1,0 +1,218 @@
+"""Orpheus 3B Multi-LoRA + SNAC 24kHz + FFmpeg stitching engine for KM Radio."""
+
+import asyncio
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+
+import numpy as np
+import soundfile as sf
+import torch
+from snac import SNAC
+from transformers import AutoTokenizer
+from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.lora.request import LoRARequest
+
+BASE_MODEL = os.getenv("ORPHEUS_BASE_MODEL", "/runpod-volume/models/orpheus-3b-0.1-ft")
+LORA_DIR = os.getenv("ORPHEUS_LORA_DIR", "/runpod-volume/loras")
+SNAC_MODEL_PATH = os.getenv("SNAC_MODEL_PATH", "/runpod-volume/models/snac_24khz")
+
+# Orpheus / Llama-3 SNAC special token IDs (aligned with train_orpheus.py)
+BOS_ID = 128000            # START_OF_TEXT
+EOT_ID = 128009            # END_OF_TEXT
+START_OF_SPEECH = 128257
+END_OF_SPEECH = 128258
+START_OF_HUMAN = 128259
+END_OF_HUMAN = 128260
+START_OF_AI = 128261
+END_OF_AI = 128262
+AUDIO_CODE_BASE = 128266
+
+PRESENTER_LORAS = {
+    "sam_reid": (1, f"{LORA_DIR}/orpheus_sam_reid_lora"),
+}
+
+UK_PRONUNCIATION_MAP = {
+    r"\bWiddecombe\b": "Widdicom",
+    r"\bWidecombe\b": "Widdicom",
+    r"\bBicester\b": "Bister",
+    r"\bCholmondeley\b": "Chumley",
+    r"\bHappisburgh\b": "Haysboro",
+    r"\bMousehole\b": "Mowzel",
+    r"\bFowey\b": "Foy",
+    r"\bGloucester\b": "Gloster",
+    r"\bWorcester\b": "Wooster",
+    r"\bLeicester\b": "Lester",
+    r"\bkmradio\b": "K M Radio",
+}
+
+
+def preprocess_uk_pronunciation(text: str) -> str:
+    """Normalize UK proper nouns and currency before tokenization."""
+    text = re.sub(r"£(\d+)\.(\d{2})\b", r"\1 pounds \2", text)
+    text = re.sub(r"£(\d+)\b", r"\1 pounds", text)
+    for pattern, phonetic in UK_PRONUNCIATION_MAP.items():
+        text = re.sub(pattern, phonetic, text, flags=re.IGNORECASE)
+    return text
+
+
+class OrpheusMultiLoraEngine:
+    """vLLM AsyncLLMEngine with multi-LoRA support and CPU SNAC decoding."""
+
+    def __init__(self) -> None:
+        self.tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL, local_files_only=True)
+        snac_src = SNAC_MODEL_PATH if os.path.isdir(SNAC_MODEL_PATH) else "hubertsiuzdak/snac_24khz"
+        self.snac = SNAC.from_pretrained(snac_src).eval().to("cpu")
+
+        engine_args = AsyncEngineArgs(
+            model=BASE_MODEL,
+            tokenizer=BASE_MODEL,
+            dtype="bfloat16",
+            max_model_len=int(os.getenv("MAX_MODEL_LEN", "2048")),
+            gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.88")),
+            enable_lora=True,
+            max_loras=int(os.getenv("MAX_GPU_LORAS", "4")),
+            max_cpu_loras=int(os.getenv("MAX_CPU_LORAS", "16")),
+            max_lora_rank=64,
+        )
+        self.llm = AsyncLLMEngine.from_engine_args(engine_args)
+
+    def _build_prompt_ids(self, text: str, speaker_tag: str | None = None) -> list[int]:
+        """Match train_orpheus.py prompt convention including START_OF_SPEECH."""
+        formatted = f"{speaker_tag}: {text}" if speaker_tag else text
+        text_ids = self.tokenizer.encode(formatted, add_special_tokens=False)
+        return [
+            START_OF_HUMAN,
+            BOS_ID,
+            *text_ids,
+            EOT_ID,
+            END_OF_HUMAN,
+            START_OF_AI,
+            START_OF_SPEECH,
+        ]
+
+    def _decode_snac(self, output_ids: list[int]) -> np.ndarray:
+        if START_OF_SPEECH in output_ids:
+            idx = len(output_ids) - 1 - output_ids[::-1].index(START_OF_SPEECH)
+            output_ids = output_ids[idx + 1 :]
+        codes = [
+            t - AUDIO_CODE_BASE
+            for t in output_ids
+            if AUDIO_CODE_BASE <= t < AUDIO_CODE_BASE + 7 * 4096
+        ]
+        num_frames = len(codes) // 7
+        if num_frames == 0:
+            raise RuntimeError("No valid SNAC audio frames generated")
+        codes = codes[: num_frames * 7]
+
+        l0, l1, l2 = [], [], []
+        for i in range(num_frames):
+            base = 7 * i
+            l0.append(codes[base])
+            l1.append(codes[base + 1] - 4096)
+            l2.append(codes[base + 2] - 2 * 4096)
+            l2.append(codes[base + 3] - 3 * 4096)
+            l1.append(codes[base + 4] - 4 * 4096)
+            l2.append(codes[base + 5] - 5 * 4096)
+            l2.append(codes[base + 6] - 6 * 4096)
+
+        with torch.inference_mode():
+            layers = [
+                torch.tensor(l0, dtype=torch.int32).clamp(0, 4095).unsqueeze(0),
+                torch.tensor(l1, dtype=torch.int32).clamp(0, 4095).unsqueeze(0),
+                torch.tensor(l2, dtype=torch.int32).clamp(0, 4095).unsqueeze(0),
+            ]
+            audio = self.snac.decode(layers).squeeze().cpu().numpy()
+        return np.clip(audio, -1.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def split_sentences(text: str, max_chars: int = 200) -> list[str]:
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+        chunks, buf = [], ""
+        for sent in sentences:
+            if buf and len(buf) + len(sent) + 1 > max_chars:
+                chunks.append(buf)
+                buf = sent
+            else:
+                buf = f"{buf} {sent}".strip() if buf else sent
+        if buf:
+            chunks.append(buf)
+        return chunks or [text.strip()]
+
+    async def synthesize_longform(
+        self, text: str, presenter: str = "sam_reid", seed: int = 42
+    ) -> tuple[bytes, float, int]:
+        clean_text = preprocess_uk_pronunciation(text)
+        chunks = self.split_sentences(clean_text, max_chars=200)
+
+        lora_req = None
+        if presenter in PRESENTER_LORAS:
+            lora_id, lora_path = PRESENTER_LORAS[presenter]
+            lora_req = LoRARequest(presenter, lora_id, lora_path)
+
+        sampling = SamplingParams(
+            temperature=0.6,
+            top_p=0.95,
+            repetition_penalty=1.1,
+            max_tokens=1500,
+            stop_token_ids=[END_OF_SPEECH, END_OF_AI],
+            seed=seed,
+        )
+
+        async def run_chunk(chunk_text: str) -> np.ndarray:
+            req_id = f"{presenter}-{uuid.uuid4().hex}"
+            prompt_ids = self._build_prompt_ids(chunk_text, speaker_tag=presenter)
+            final_output = None
+            async for out in self.llm.generate(
+                {"prompt_token_ids": prompt_ids}, sampling, req_id, lora_request=lora_req
+            ):
+                final_output = out
+            return self._decode_snac(list(final_output.outputs[0].token_ids))
+
+        wav_arrays = await asyncio.gather(*(run_chunk(c) for c in chunks))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for idx, arr in enumerate(wav_arrays):
+                p = os.path.join(tmp, f"chunk_{idx:03d}.wav")
+                sf.write(p, arr, 24000, subtype="PCM_16")
+                paths.append(p)
+
+            out_path = os.path.join(tmp, "stitched.wav")
+            if len(paths) == 1:
+                out_path = paths[0]
+            else:
+                cmd = ["ffmpeg", "-y"]
+                for p in paths:
+                    cmd += ["-i", p]
+                filters = []
+                for i in range(len(paths)):
+                    filters.append(
+                        f"[{i}:a]silenceremove=start_periods=1:start_threshold=-45dB:"
+                        f"stop_periods=-1:stop_duration=0.08:stop_threshold=-45dB,"
+                        f"afade=t=in:d=0.006[c{i}]"
+                    )
+                prev = "[c0]"
+                for i in range(1, len(paths)):
+                    nxt = f"[m{i}]" if i < len(paths) - 1 else "[out]"
+                    filters.append(f"{prev}[c{i}]acrossfade=d=0.025:c1=tri:c2=tri{nxt}")
+                    prev = nxt
+                cmd += [
+                    "-filter_complex",
+                    ";".join(filters),
+                    "-map",
+                    "[out]",
+                    "-ar",
+                    "24000",
+                    "-ac",
+                    "1",
+                    out_path,
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            info = sf.info(out_path)
+            with open(out_path, "rb") as f:
+                wav_bytes = f.read()
+            return wav_bytes, round(info.duration, 3), len(chunks)

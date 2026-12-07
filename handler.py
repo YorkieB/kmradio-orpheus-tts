@@ -38,10 +38,18 @@ async def handler(job: dict) -> dict:
     presenter = (job_input.get("presenter") or "sam_reid").strip().lower()
     mode = (job_input.get("mode") or "link").strip().lower()
     seed = int(job_input.get("seed") or 42)
+    temperature = job_input.get("temperature")
+    top_p = job_input.get("top_p")
+    repetition_penalty = job_input.get("repetition_penalty")
 
     t0 = time.monotonic()
     wav_bytes, duration_sec, num_chunks = await engine.synthesize_longform(
-        text=text, presenter=presenter, seed=seed
+        text=text,
+        presenter=presenter,
+        seed=seed,
+        temperature=float(temperature) if temperature is not None else None,
+        top_p=float(top_p) if top_p is not None else None,
+        repetition_penalty=float(repetition_penalty) if repetition_penalty is not None else None,
     )
 
     object_key = f"{presenter}/{mode}/{int(time.time())}_{uuid.uuid4().hex[:8]}.wav"

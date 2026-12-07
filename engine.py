@@ -144,7 +144,13 @@ class OrpheusMultiLoraEngine:
         return chunks or [text.strip()]
 
     async def synthesize_longform(
-        self, text: str, presenter: str = "sam_reid", seed: int = 42
+        self,
+        text: str,
+        presenter: str = "sam_reid",
+        seed: int = 42,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
     ) -> tuple[bytes, float, int]:
         clean_text = preprocess_uk_pronunciation(text)
         chunks = self.split_sentences(clean_text, max_chars=200)
@@ -156,9 +162,9 @@ class OrpheusMultiLoraEngine:
             lora_req = LoRARequest(presenter, lora_id, lora_path)
 
         sampling = SamplingParams(
-            temperature=float(os.getenv("ORPHEUS_TEMPERATURE", "0.45")),
-            top_p=float(os.getenv("ORPHEUS_TOP_P", "0.85")),
-            repetition_penalty=1.1,
+            temperature=temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.5")),
+            top_p=top_p if top_p is not None else float(os.getenv("ORPHEUS_TOP_P", "0.9")),
+            repetition_penalty=repetition_penalty if repetition_penalty is not None else float(os.getenv("ORPHEUS_REP_PENALTY", "1.05")),
             max_tokens=1500,
             stop_token_ids=[END_OF_SPEECH, END_OF_AI],
             seed=seed,

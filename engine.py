@@ -61,6 +61,16 @@ PRESENTER_RVC = {
         "rms_mix_rate": 0.25,
         "filter_radius": 3,
     },
+    "kate_morgan": {
+        "driver_presenter": "sam_reid",
+        "model_path": f"{RVC_DIR}/kate_morgan/kate_morgan.pth",
+        "index_path": f"{RVC_DIR}/kate_morgan/added_IVF1333_Flat_nprobe_1_kate_morgan_v2.index",
+        "f0up_key": 7,
+        "index_rate": 0.30,
+        "protect": 0.45,
+        "rms_mix_rate": 0.25,
+        "filter_radius": 3,
+    },
 }
 
 UK_PRONUNCIATION_MAP = {

@@ -33,6 +33,7 @@ AUDIO_CODE_BASE = 128266
 PRESENTER_LORAS = {
     "sam_reid": (1, f"{LORA_DIR}/orpheus_sam_reid_lora", "sam_reid"),
     "holly_brooks": (2, f"{LORA_DIR}/orpheus_holly_brooks_lora", "tara"),
+    "sarah_quinn": (3, f"{LORA_DIR}/orpheus_sarah_quinn_lora", "tara"),
 }
 
 UK_PRONUNCIATION_MAP = {

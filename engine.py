@@ -1,6 +1,7 @@
 """Orpheus 3B Multi-LoRA + SNAC 24kHz + FFmpeg stitching engine for KM Radio."""
 
 import asyncio
+import json
 import os
 import re
 import subprocess
@@ -17,7 +18,10 @@ from vllm.lora.request import LoRARequest
 
 BASE_MODEL = os.getenv("ORPHEUS_BASE_MODEL", "/runpod-volume/models/orpheus-3b-0.1-ft")
 LORA_DIR = os.getenv("ORPHEUS_LORA_DIR", "/runpod-volume/loras")
+RVC_DIR = os.getenv("ORPHEUS_RVC_DIR", "/runpod-volume/rvc")
 SNAC_MODEL_PATH = os.getenv("SNAC_MODEL_PATH", "/runpod-volume/models/snac_24khz")
+RVC_PYTHON = os.getenv("RVC_PYTHON", "/opt/rvc_venv/bin/python")
+RVC_WORKER_SCRIPT = os.getenv("RVC_WORKER_SCRIPT", "/app/rvc_worker.py")
 
 # Orpheus / Llama-3 SNAC special token IDs (aligned with train_orpheus.py)
 BOS_ID = 128000            # START_OF_TEXT
@@ -34,6 +38,19 @@ PRESENTER_LORAS = {
     "sam_reid": (1, f"{LORA_DIR}/orpheus_sam_reid_lora", "sam_reid"),
     "holly_brooks": (2, f"{LORA_DIR}/orpheus_holly_brooks_lora", "tara"),
     "sarah_quinn": (3, f"{LORA_DIR}/orpheus_sarah_quinn_lora", "tara"),
+}
+
+PRESENTER_RVC = {
+    "sarah_quinn": {
+        "driver_presenter": "sam_reid",
+        "model_path": f"{RVC_DIR}/sarah_quinn/sarah_quinn.pth",
+        "index_path": f"{RVC_DIR}/sarah_quinn/added_IVF1213_Flat_nprobe_1_sarah_quinn_v2.index",
+        "f0up_key": 7,
+        "index_rate": 0.30,
+        "protect": 0.45,
+        "rms_mix_rate": 0.25,
+        "filter_radius": 3,
+    }
 }
 
 UK_PRONUNCIATION_MAP = {
@@ -73,13 +90,39 @@ class OrpheusMultiLoraEngine:
             tokenizer=BASE_MODEL,
             dtype="bfloat16",
             max_model_len=int(os.getenv("MAX_MODEL_LEN", "2048")),
-            gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.88")),
+            gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.80")),
             enable_lora=True,
             max_loras=int(os.getenv("MAX_GPU_LORAS", "4")),
             max_cpu_loras=int(os.getenv("MAX_CPU_LORAS", "16")),
             max_lora_rank=64,
         )
         self.llm = AsyncLLMEngine.from_engine_args(engine_args)
+        self._rvc_proc: subprocess.Popen | None = None
+        self._rvc_lock = asyncio.Lock()
+
+    def _run_rvc_sync(self, payload: dict) -> None:
+        if self._rvc_proc is None or self._rvc_proc.poll() is not None:
+            self._rvc_proc = subprocess.Popen(
+                [RVC_PYTHON, "-u", RVC_WORKER_SCRIPT],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        assert self._rvc_proc.stdin is not None and self._rvc_proc.stdout is not None
+        self._rvc_proc.stdin.write(json.dumps(payload) + "\n")
+        self._rvc_proc.stdin.flush()
+        while True:
+            line = self._rvc_proc.stdout.readline()
+            if not line:
+                raise RuntimeError("RVC worker exited unexpectedly")
+            s = line.strip()
+            if s.startswith("{") and '"ok"' in s:
+                res = json.loads(s)
+                if not res.get("ok"):
+                    raise RuntimeError(f"RVC inference failed: {res.get('error')}")
+                return
 
     def _build_prompt_ids(self, text: str, speaker_tag: str | None = None) -> list[int]:
         """Match train_orpheus.py prompt convention including START_OF_SPEECH."""
@@ -155,11 +198,19 @@ class OrpheusMultiLoraEngine:
         clean_text = preprocess_uk_pronunciation(text)
         chunks = self.split_sentences(clean_text, max_chars=200)
 
+        rvc_cfg = PRESENTER_RVC.get(presenter)
+        use_rvc = bool(
+            rvc_cfg
+            and os.path.isfile(rvc_cfg["model_path"])
+            and os.path.isfile(RVC_PYTHON)
+        )
+        synth_presenter = rvc_cfg["driver_presenter"] if use_rvc else presenter
+
         lora_req = None
-        prompt_tag = presenter
-        if presenter in PRESENTER_LORAS:
-            lora_id, lora_path, prompt_tag = PRESENTER_LORAS[presenter]
-            lora_req = LoRARequest(presenter, lora_id, lora_path)
+        prompt_tag = synth_presenter
+        if synth_presenter in PRESENTER_LORAS:
+            lora_id, lora_path, prompt_tag = PRESENTER_LORAS[synth_presenter]
+            lora_req = LoRARequest(synth_presenter, lora_id, lora_path)
 
         sampling = SamplingParams(
             temperature=temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.5")),
@@ -220,6 +271,23 @@ class OrpheusMultiLoraEngine:
                     out_path,
                 ]
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            if use_rvc:
+                rvc_out = os.path.join(tmp, "rvc_out.wav")
+                payload = {
+                    "in_path": out_path,
+                    "out_path": rvc_out,
+                    "model_path": rvc_cfg["model_path"],
+                    "index_path": rvc_cfg["index_path"],
+                    "f0up_key": rvc_cfg["f0up_key"],
+                    "index_rate": rvc_cfg["index_rate"],
+                    "protect": rvc_cfg["protect"],
+                    "rms_mix_rate": rvc_cfg["rms_mix_rate"],
+                    "filter_radius": rvc_cfg["filter_radius"],
+                }
+                async with self._rvc_lock:
+                    await asyncio.to_thread(self._run_rvc_sync, payload)
+                out_path = rvc_out
 
             info = sf.info(out_path)
             with open(out_path, "rb") as f:

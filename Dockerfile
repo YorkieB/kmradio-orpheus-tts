@@ -36,8 +36,17 @@ RUN python -c "import sys, torch, torchvision, triton, vllm, transformers, token
     print('python:', sys.version.split()[0], 'torch:', torch.__version__, 'triton:', triton.__version__, \
           'vllm:', vllm.__version__, 'transformers:', transformers.__version__)"
 
+# Install isolated Python 3.10 RVC v2 environment (rvc-python + fairseq + torch 2.3.1)
+RUN uv venv /opt/rvc_venv --python 3.10 --seed && \
+    uv pip install --python /opt/rvc_venv/bin/python --no-cache "setuptools<70" wheel "numpy<2" cython && \
+    uv pip install --python /opt/rvc_venv/bin/python --no-cache --no-build-isolation fairseq==0.12.2 && \
+    uv pip install --python /opt/rvc_venv/bin/python --no-cache rvc-python==0.1.5 torch==2.3.1 torchaudio==2.3.1 \
+      --index-url https://download.pytorch.org/whl/cu121 --extra-index-url https://pypi.org/simple && \
+    uv pip install --python /opt/rvc_venv/bin/python --no-cache "setuptools<70" && \
+    /opt/rvc_venv/bin/python -c "from rvc_python.infer import RVCInference; RVCInference(device='cpu'); print('RVC_BUILD_OK')"
+
 WORKDIR /app
-COPY engine.py handler.py /app/
+COPY engine.py handler.py rvc_worker.py /app/
 
 # Clear any inherited entrypoint and start the Serverless Queue worker directly
 ENTRYPOINT []

@@ -50,7 +50,17 @@ PRESENTER_RVC = {
         "protect": 0.45,
         "rms_mix_rate": 0.25,
         "filter_radius": 3,
-    }
+    },
+    "jake_ellis": {
+        "driver_presenter": "sam_reid",
+        "model_path": f"{RVC_DIR}/jake_ellis/jake_ellis.pth",
+        "index_path": f"{RVC_DIR}/jake_ellis/added_IVF1172_Flat_nprobe_1_jake_ellis_v2.index",
+        "f0up_key": 0,
+        "index_rate": 0.30,
+        "protect": 0.45,
+        "rms_mix_rate": 0.25,
+        "filter_radius": 3,
+    },
 }
 
 UK_PRONUNCIATION_MAP = {

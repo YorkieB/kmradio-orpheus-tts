@@ -156,8 +156,8 @@ class OrpheusMultiLoraEngine:
             lora_req = LoRARequest(presenter, lora_id, lora_path)
 
         sampling = SamplingParams(
-            temperature=0.6,
-            top_p=0.95,
+            temperature=float(os.getenv("ORPHEUS_TEMPERATURE", "0.45")),
+            top_p=float(os.getenv("ORPHEUS_TOP_P", "0.85")),
             repetition_penalty=1.1,
             max_tokens=1500,
             stop_token_ids=[END_OF_SPEECH, END_OF_AI],

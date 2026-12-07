@@ -31,8 +31,8 @@ END_OF_AI = 128262
 AUDIO_CODE_BASE = 128266
 
 PRESENTER_LORAS = {
-    "sam_reid": (1, f"{LORA_DIR}/orpheus_sam_reid_lora"),
-    "holly_brooks": (2, f"{LORA_DIR}/orpheus_holly_brooks_lora"),
+    "sam_reid": (1, f"{LORA_DIR}/orpheus_sam_reid_lora", "sam_reid"),
+    "holly_brooks": (2, f"{LORA_DIR}/orpheus_holly_brooks_lora", "tara"),
 }
 
 UK_PRONUNCIATION_MAP = {
@@ -149,8 +149,9 @@ class OrpheusMultiLoraEngine:
         chunks = self.split_sentences(clean_text, max_chars=200)
 
         lora_req = None
+        prompt_tag = presenter
         if presenter in PRESENTER_LORAS:
-            lora_id, lora_path = PRESENTER_LORAS[presenter]
+            lora_id, lora_path, prompt_tag = PRESENTER_LORAS[presenter]
             lora_req = LoRARequest(presenter, lora_id, lora_path)
 
         sampling = SamplingParams(
@@ -164,7 +165,7 @@ class OrpheusMultiLoraEngine:
 
         async def run_chunk(chunk_text: str) -> np.ndarray:
             req_id = f"{presenter}-{uuid.uuid4().hex}"
-            prompt_ids = self._build_prompt_ids(chunk_text, speaker_tag=presenter)
+            prompt_ids = self._build_prompt_ids(chunk_text, speaker_tag=prompt_tag)
             final_output = None
             async for out in self.llm.generate(
                 {"prompt_token_ids": prompt_ids}, sampling, req_id, lora_request=lora_req

@@ -14,6 +14,7 @@ import torch
 from snac import SNAC
 from transformers import AutoTokenizer
 from vllm import AsyncEngineArgs, AsyncLLMEngine, SamplingParams
+from vllm.engine.async_llm_engine import AsyncEngineDeadError
 from vllm.lora.request import LoRARequest
 
 BASE_MODEL = os.getenv("ORPHEUS_BASE_MODEL", "/runpod-volume/models/orpheus-3b-0.1-ft")
@@ -42,12 +43,12 @@ PRESENTER_LORAS = {
 
 PRESENTER_RVC = {
     "sarah_quinn": {
-        "driver_presenter": "sam_reid",
+        "driver_presenter": "holly_brooks",
         "model_path": f"{RVC_DIR}/sarah_quinn/sarah_quinn.pth",
         "index_path": f"{RVC_DIR}/sarah_quinn/added_IVF1213_Flat_nprobe_1_sarah_quinn_v2.index",
-        "f0up_key": 7,
+        "f0up_key": 0,
         "index_rate": 0.30,
-        "protect": 0.45,
+        "protect": 0.50,
         "rms_mix_rate": 0.25,
         "filter_radius": 3,
     },
@@ -57,17 +58,17 @@ PRESENTER_RVC = {
         "index_path": f"{RVC_DIR}/jake_ellis/added_IVF1172_Flat_nprobe_1_jake_ellis_v2.index",
         "f0up_key": 0,
         "index_rate": 0.30,
-        "protect": 0.45,
+        "protect": 0.50,
         "rms_mix_rate": 0.25,
         "filter_radius": 3,
     },
     "kate_morgan": {
-        "driver_presenter": "sam_reid",
+        "driver_presenter": "holly_brooks",
         "model_path": f"{RVC_DIR}/kate_morgan/kate_morgan.pth",
         "index_path": f"{RVC_DIR}/kate_morgan/added_IVF1333_Flat_nprobe_1_kate_morgan_v2.index",
-        "f0up_key": 7,
+        "f0up_key": 0,
         "index_rate": 0.30,
-        "protect": 0.45,
+        "protect": 0.50,
         "rms_mix_rate": 0.25,
         "filter_radius": 3,
     },
@@ -91,9 +92,15 @@ UK_PRONUNCIATION_MAP = {
 
 
 def preprocess_uk_pronunciation(text: str) -> str:
-    """Normalize UK proper nouns and currency before tokenization."""
+    """Normalize UK proper nouns, currency, and punctuation for natural Orpheus prosody."""
     text = re.sub(r"£(\d+)\.(\d{2})\b", r"\1 pounds \2", text)
     text = re.sub(r"£(\d+)\b", r"\1 pounds", text)
+    # Replace Google-TTS-style ellipses and em-dashes with clean natural punctuation
+    text = re.sub(r"(?:\.{2,}|\u2026)\s*$", ".", text.strip())
+    text = re.sub(r"\s*(?:\.{2,}|\u2026)\s*", ", ", text)
+    text = re.sub(r"\s*[\u2014\u2013]\s*", ", ", text)
+    text = re.sub(r",\s*,+", ", ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
     for pattern, phonetic in UK_PRONUNCIATION_MAP.items():
         text = re.sub(pattern, phonetic, text, flags=re.IGNORECASE)
     return text
@@ -107,11 +114,12 @@ class OrpheusMultiLoraEngine:
         snac_src = SNAC_MODEL_PATH if os.path.isdir(SNAC_MODEL_PATH) else "hubertsiuzdak/snac_24khz"
         self.snac = SNAC.from_pretrained(snac_src).eval().to("cpu")
 
+        self.max_model_len = int(os.getenv("MAX_MODEL_LEN", "2048"))
         engine_args = AsyncEngineArgs(
             model=BASE_MODEL,
             tokenizer=BASE_MODEL,
             dtype="bfloat16",
-            max_model_len=int(os.getenv("MAX_MODEL_LEN", "2048")),
+            max_model_len=self.max_model_len,
             gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.65")),
             enable_lora=True,
             max_loras=int(os.getenv("MAX_GPU_LORAS", "4")),
@@ -221,7 +229,8 @@ class OrpheusMultiLoraEngine:
         if presenter not in VERIFIED_PRESENTERS:
             presenter = "sam_reid"
         clean_text = preprocess_uk_pronunciation(text)
-        chunks = self.split_sentences(clean_text, max_chars=200)
+        # Single-pass up to 380 chars (~60-65 words) preserves natural breath arcs & room tone
+        chunks = self.split_sentences(clean_text, max_chars=380)
 
         rvc_cfg = PRESENTER_RVC.get(presenter)
         use_rvc = bool(
@@ -237,23 +246,30 @@ class OrpheusMultiLoraEngine:
             lora_id, lora_path, prompt_tag = PRESENTER_LORAS[synth_presenter]
             lora_req = LoRARequest(synth_presenter, lora_id, lora_path)
 
-        sampling = SamplingParams(
-            temperature=temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.5")),
-            top_p=top_p if top_p is not None else float(os.getenv("ORPHEUS_TOP_P", "0.9")),
-            repetition_penalty=repetition_penalty if repetition_penalty is not None else float(os.getenv("ORPHEUS_REP_PENALTY", "1.05")),
-            max_tokens=1500,
-            stop_token_ids=[END_OF_SPEECH, END_OF_AI],
-            seed=seed,
-        )
+        base_temp = temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.62"))
+        base_top_p = top_p if top_p is not None else float(os.getenv("ORPHEUS_TOP_P", "0.95"))
+        base_rep = repetition_penalty if repetition_penalty is not None else float(os.getenv("ORPHEUS_REP_PENALTY", "1.10"))
 
         async def run_chunk(chunk_text: str) -> np.ndarray:
             req_id = f"{presenter}-{uuid.uuid4().hex}"
             prompt_ids = self._build_prompt_ids(chunk_text, speaker_tag=prompt_tag)
+            safe_max_tokens = max(512, min(1900, self.max_model_len - len(prompt_ids) - 16))
+            sampling = SamplingParams(
+                temperature=base_temp,
+                top_p=base_top_p,
+                repetition_penalty=base_rep,
+                max_tokens=safe_max_tokens,
+                stop_token_ids=[END_OF_SPEECH, END_OF_AI],
+                seed=seed,
+            )
             final_output = None
-            async for out in self.llm.generate(
-                {"prompt_token_ids": prompt_ids}, sampling, req_id, lora_request=lora_req
-            ):
-                final_output = out
+            try:
+                async for out in self.llm.generate(
+                    {"prompt_token_ids": prompt_ids}, sampling, req_id, lora_request=lora_req
+                ):
+                    final_output = out
+            except AsyncEngineDeadError:
+                os._exit(1)
             return self._decode_snac(list(final_output.outputs[0].token_ids))
 
         wav_arrays = await asyncio.gather(*(run_chunk(c) for c in chunks))
@@ -267,23 +283,33 @@ class OrpheusMultiLoraEngine:
 
             out_path = os.path.join(tmp, "stitched.wav")
             if len(paths) == 1:
-                out_path = paths[0]
+                # Trim only outer dead air; NEVER delete internal breaths inside sentences
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", paths[0],
+                        "-af",
+                        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,"
+                        "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,areverse,"
+                        "afade=t=in:d=0.008,apad=pad_dur=0.08",
+                        "-ar", "24000", "-ac", "1", out_path,
+                    ],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
             else:
                 cmd = ["ffmpeg", "-y"]
                 for p in paths:
                     cmd += ["-i", p]
                 filters = []
+                concat_inputs = []
                 for i in range(len(paths)):
+                    pad_tail = ",apad=pad_dur=0.22" if i < len(paths) - 1 else ",apad=pad_dur=0.08"
                     filters.append(
-                        f"[{i}:a]silenceremove=start_periods=1:start_threshold=-45dB:"
-                        f"stop_periods=-1:stop_duration=0.08:stop_threshold=-45dB,"
-                        f"afade=t=in:d=0.006[c{i}]"
+                        f"[{i}:a]silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,"
+                        f"areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,areverse,"
+                        f"afade=t=in:d=0.008{pad_tail}[c{i}]"
                     )
-                prev = "[c0]"
-                for i in range(1, len(paths)):
-                    nxt = f"[m{i}]" if i < len(paths) - 1 else "[out]"
-                    filters.append(f"{prev}[c{i}]acrossfade=d=0.025:c1=tri:c2=tri{nxt}")
-                    prev = nxt
+                    concat_inputs.append(f"[c{i}]")
+                filters.append(f"{''.join(concat_inputs)}concat=n={len(paths)}:v=0:a=1[out]")
                 cmd += [
                     "-filter_complex",
                     ";".join(filters),
@@ -377,12 +403,12 @@ class OrpheusMultiLoraEngine:
                 filters = []
                 concat_inputs = []
                 for i in range(len(paths)):
-                    pad_tail = ",apad=pad_dur=0.14" if i < len(paths) - 1 else ""
+                    pad_tail = ",apad=pad_dur=0.16" if i < len(paths) - 1 else ",apad=pad_dur=0.08"
                     filters.append(
                         f"[{i}:a]aresample={max_sr},aformat=channel_layouts=mono,"
-                        f"silenceremove=start_periods=1:start_threshold=-45dB:"
-                        f"stop_periods=-1:stop_duration=0.06:stop_threshold=-45dB,"
-                        f"afade=t=in:d=0.006{pad_tail}[t{i}]"
+                        f"silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,"
+                        f"areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,areverse,"
+                        f"afade=t=in:d=0.008{pad_tail}[t{i}]"
                     )
                     concat_inputs.append(f"[t{i}]")
                 filters.append(f"{''.join(concat_inputs)}concat=n={len(paths)}:v=0:a=1[out]")

@@ -29,13 +29,14 @@ s3_client = boto3.client(
 
 
 async def handler(job: dict) -> dict:
-    """Synthesize speech with Orpheus Multi-LoRA, upload WAV to R2, return presigned URL."""
+    """Synthesize speech (single-turn or batched duo) with Orpheus Multi-LoRA/RVC, upload WAV to R2, return presigned URL."""
     job_input = job.get("input") or {}
+    turns = job_input.get("turns")
     text = (job_input.get("text") or "").strip()
-    if not text:
-        return {"error": "Missing required 'text' field in input"}
+    if not turns and not text:
+        return {"error": "Missing required 'text' or 'turns' field in input"}
 
-    presenter = (job_input.get("presenter") or "sam_reid").strip().lower()
+    presenter = (job_input.get("presenter") or ("breakfast" if turns else "sam_reid")).strip().lower()
     mode = (job_input.get("mode") or "link").strip().lower()
     seed = int(job_input.get("seed") or 42)
     temperature = job_input.get("temperature")
@@ -43,14 +44,23 @@ async def handler(job: dict) -> dict:
     repetition_penalty = job_input.get("repetition_penalty")
 
     t0 = time.monotonic()
-    wav_bytes, duration_sec, num_chunks = await engine.synthesize_longform(
-        text=text,
-        presenter=presenter,
-        seed=seed,
-        temperature=float(temperature) if temperature is not None else None,
-        top_p=float(top_p) if top_p is not None else None,
-        repetition_penalty=float(repetition_penalty) if repetition_penalty is not None else None,
-    )
+    if isinstance(turns, list) and len(turns) > 0:
+        wav_bytes, duration_sec, num_chunks = await engine.synthesize_duo_turns(
+            turns=turns,
+            seed=seed,
+            temperature=float(temperature) if temperature is not None else None,
+            top_p=float(top_p) if top_p is not None else None,
+            repetition_penalty=float(repetition_penalty) if repetition_penalty is not None else None,
+        )
+    else:
+        wav_bytes, duration_sec, num_chunks = await engine.synthesize_longform(
+            text=text,
+            presenter=presenter,
+            seed=seed,
+            temperature=float(temperature) if temperature is not None else None,
+            top_p=float(top_p) if top_p is not None else None,
+            repetition_penalty=float(repetition_penalty) if repetition_penalty is not None else None,
+        )
 
     object_key = f"{presenter}/{mode}/{int(time.time())}_{uuid.uuid4().hex[:8]}.wav"
     s3_client.put_object(

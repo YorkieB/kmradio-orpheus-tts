@@ -73,17 +73,19 @@ PRESENTER_RVC = {
     },
 }
 
+VERIFIED_PRESENTERS = set(PRESENTER_LORAS.keys()) | set(PRESENTER_RVC.keys())
+
 UK_PRONUNCIATION_MAP = {
-    r"\bWiddecombe\b": "Widdicom",
-    r"\bWidecombe\b": "Widdicom",
-    r"\bBicester\b": "Bister",
+    r"\bWiddecombe\b": "Widd-uh-come",
+    r"\bWidecombe\b": "Widd-uh-come",
+    r"\bBicester\b": "Bis-ter",
     r"\bCholmondeley\b": "Chumley",
     r"\bHappisburgh\b": "Haysboro",
-    r"\bMousehole\b": "Mowzel",
+    r"\bMousehole\b": "Mow-zull",
     r"\bFowey\b": "Foy",
-    r"\bGloucester\b": "Gloster",
-    r"\bWorcester\b": "Wooster",
-    r"\bLeicester\b": "Lester",
+    r"\bGloucester\b": "Gloss-ter",
+    r"\bWorcester\b": "Wuss-ter",
+    r"\bLeicester\b": "Less-ter",
     r"\bkmradio\b": "K M Radio",
 }
 
@@ -110,7 +112,7 @@ class OrpheusMultiLoraEngine:
             tokenizer=BASE_MODEL,
             dtype="bfloat16",
             max_model_len=int(os.getenv("MAX_MODEL_LEN", "2048")),
-            gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.80")),
+            gpu_memory_utilization=float(os.getenv("GPU_MEMORY_UTILIZATION", "0.65")),
             enable_lora=True,
             max_loras=int(os.getenv("MAX_GPU_LORAS", "4")),
             max_cpu_loras=int(os.getenv("MAX_CPU_LORAS", "16")),
@@ -215,6 +217,9 @@ class OrpheusMultiLoraEngine:
         top_p: float | None = None,
         repetition_penalty: float | None = None,
     ) -> tuple[bytes, float, int]:
+        presenter = (presenter or "sam_reid").strip().lower()
+        if presenter not in VERIFIED_PRESENTERS:
+            presenter = "sam_reid"
         clean_text = preprocess_uk_pronunciation(text)
         chunks = self.split_sentences(clean_text, max_chars=200)
 
@@ -313,3 +318,90 @@ class OrpheusMultiLoraEngine:
             with open(out_path, "rb") as f:
                 wav_bytes = f.read()
             return wav_bytes, round(info.duration, 3), len(chunks)
+
+    async def synthesize_duo_turns(
+        self,
+        turns: list[dict],
+        seed: int = 42,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+    ) -> tuple[bytes, float, int]:
+        """Synthesize multi-speaker duo turns inside a single GPU job and stitch cleanly at uniform sample rate."""
+        valid_turns = [
+            (
+                (t.get("presenter") or "sam_reid").strip().lower(),
+                (t.get("text") or "").strip(),
+            )
+            for t in turns
+            if (t.get("text") or "").strip()
+        ]
+        if not valid_turns:
+            raise ValueError("No valid turns provided for batched duo synthesis")
+
+        rendered = await asyncio.gather(
+            *(
+                self.synthesize_longform(
+                    text=t_text,
+                    presenter=t_pres,
+                    seed=seed + idx,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                )
+                for idx, (t_pres, t_text) in enumerate(valid_turns)
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            max_sr = 24000
+            total_chunks = 0
+            for idx, (wav_bytes, _, n_chunks) in enumerate(rendered):
+                p = os.path.join(tmp, f"turn_{idx:02d}.wav")
+                with open(p, "wb") as f:
+                    f.write(wav_bytes)
+                sr = sf.info(p).samplerate
+                if sr > max_sr:
+                    max_sr = sr
+                total_chunks += n_chunks
+                paths.append(p)
+
+            out_path = os.path.join(tmp, "duo_stitched.wav")
+            if len(paths) == 1:
+                out_path = paths[0]
+            else:
+                cmd = ["ffmpeg", "-y"]
+                for p in paths:
+                    cmd += ["-i", p]
+                filters = []
+                concat_inputs = []
+                for i in range(len(paths)):
+                    pad_tail = ",apad=pad_dur=0.14" if i < len(paths) - 1 else ""
+                    filters.append(
+                        f"[{i}:a]aresample={max_sr},aformat=channel_layouts=mono,"
+                        f"silenceremove=start_periods=1:start_threshold=-45dB:"
+                        f"stop_periods=-1:stop_duration=0.06:stop_threshold=-45dB,"
+                        f"afade=t=in:d=0.006{pad_tail}[t{i}]"
+                    )
+                    concat_inputs.append(f"[t{i}]")
+                filters.append(f"{''.join(concat_inputs)}concat=n={len(paths)}:v=0:a=1[out]")
+                cmd += [
+                    "-filter_complex",
+                    ";".join(filters),
+                    "-map",
+                    "[out]",
+                    "-ar",
+                    str(max_sr),
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    out_path,
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            info = sf.info(out_path)
+            with open(out_path, "rb") as f:
+                wav_bytes = f.read()
+            return wav_bytes, round(info.duration, 3), total_chunks

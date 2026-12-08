@@ -42,6 +42,16 @@ PRESENTER_LORAS = {
 }
 
 PRESENTER_RVC = {
+    "holly_brooks": {
+        "driver_presenter": "holly_brooks",
+        "model_path": f"{RVC_DIR}/holly_brooks/holly_brooks.pth",
+        "index_path": f"{RVC_DIR}/holly_brooks/holly_brooks.index",
+        "f0up_key": 0,
+        "index_rate": 0.30,
+        "protect": 0.50,
+        "rms_mix_rate": 0.25,
+        "filter_radius": 3,
+    },
     "sarah_quinn": {
         "driver_presenter": "holly_brooks",
         "model_path": f"{RVC_DIR}/sarah_quinn/sarah_quinn.pth",
@@ -246,7 +256,7 @@ class OrpheusMultiLoraEngine:
             lora_id, lora_path, prompt_tag = PRESENTER_LORAS[synth_presenter]
             lora_req = LoRARequest(synth_presenter, lora_id, lora_path)
 
-        base_temp = temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.62"))
+        base_temp = temperature if temperature is not None else float(os.getenv("ORPHEUS_TEMPERATURE", "0.56"))
         base_top_p = top_p if top_p is not None else float(os.getenv("ORPHEUS_TOP_P", "0.95"))
         base_rep = repetition_penalty if repetition_penalty is not None else float(os.getenv("ORPHEUS_REP_PENALTY", "1.10"))
 

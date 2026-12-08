@@ -42,6 +42,16 @@ PRESENTER_LORAS = {
 }
 
 PRESENTER_RVC = {
+    "sam_reid": {
+        "driver_presenter": "sam_reid",
+        "model_path": f"{RVC_DIR}/sam_reid/sam_reid.pth",
+        "index_path": f"{RVC_DIR}/sam_reid/sam_reid.index",
+        "f0up_key": 0,
+        "index_rate": 0.30,
+        "protect": 0.50,
+        "rms_mix_rate": 0.25,
+        "filter_radius": 3,
+    },
     "holly_brooks": {
         "driver_presenter": "holly_brooks",
         "model_path": f"{RVC_DIR}/holly_brooks/holly_brooks.pth",
